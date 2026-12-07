@@ -138,21 +138,21 @@ def main(argv=None) -> int:
             term=get_ocean_term("Salinity", yaml_path=ocean_terms_path),
             filename=f"DINO_{run_name}1y_grid_T.nc",
         ),
-        #TermDef(
+        # TermDef(
         #    key="e3t",
         #    term=get_ocean_term("VerticalThickness", yaml_path=ocean_terms_path),
         #    filename=f"DINO_{run_name}1y_grid_T.nc",
-        #),
-        #TermDef(
+        # ),
+        # TermDef(
         #    key="rhop",
         #    term=get_ocean_term("PotentialDensity", yaml_path=ocean_terms_path),
         #    filename=f"DINO_{run_name}1y_grid_T.nc",
-        #),
+        # ),
         TermDef(
-             key="ssh",
-             term=get_ocean_term("ssh", yaml_path=ocean_terms_path),
-             filename=f"DINO_{run_name}1y_grid_T.nc",
-                ),
+            key="ssh",
+            term=get_ocean_term("ssh", yaml_path=ocean_terms_path),
+            filename=f"DINO_{run_name}1y_grid_T.nc",
+        ),
     ]
 
     run_pipeline(

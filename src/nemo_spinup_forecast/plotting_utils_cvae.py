@@ -1,4 +1,3 @@
-
 """Plotting helpers for the Jumper notebook supporting both PCA and ConvVAE."""
 
 from typing import Sequence, Any
@@ -36,7 +35,7 @@ def plot_simulation_snapshots(simus: Sequence, names: Sequence[str]):
         else:
             im = ax.pcolormesh(data)
             ax.set_title(f"{name}")
-            
+
         plt.colorbar(im, ax=ax)
         ax.set_xlabel("x (grid index)")
         ax.set_ylabel("y (grid index)")
@@ -72,28 +71,38 @@ def plot_dr_diagnostics(simus: Sequence, names: Sequence[str], colors: Sequence[
 
         # --- Row 0: Variance Ratio (PCA) or Loss Curve (ConvVAE) ---
         if hasattr(dr_model, "explained_variance_ratio_"):
-            axes[0, i].plot(dr_model.explained_variance_ratio_ * 100, "ko-", markersize=4)
+            axes[0, i].plot(
+                dr_model.explained_variance_ratio_ * 100, "ko-", markersize=4
+            )
             axes[0, i].set_title(f"Explained Variance Ratio - {name}")
             axes[0, i].set_xlabel("Component")
             axes[0, i].set_ylabel("Variance (%)")
         elif hasattr(dr_model, "train_losses") and len(dr_model.train_losses) > 0:
             axes[0, i].plot(dr_model.train_losses, label="Train Loss", color=color)
             if hasattr(dr_model, "val_losses") and len(dr_model.val_losses) > 0:
-                axes[0, i].plot(dr_model.val_losses, label="Val Loss", linestyle="--", color="black")
+                axes[0, i].plot(
+                    dr_model.val_losses, label="Val Loss", linestyle="--", color="black"
+                )
             axes[0, i].set_title(f"CVAE Training Loss - {name}")
             axes[0, i].set_xlabel("Epoch")
             axes[0, i].set_ylabel("Loss")
             axes[0, i].legend()
         else:
-            axes[0, i].text(0.5, 0.5, "No Diagnostic Stats Available", ha="center", va="center")
+            axes[0, i].text(
+                0.5, 0.5, "No Diagnostic Stats Available", ha="center", va="center"
+            )
             axes[0, i].set_title(f"Diagnostics - {name}")
 
         # --- Row 1: Latent Space Time Series (1st & 2nd components/dimensions) ---
         latents = getattr(simu, "components", getattr(simu, "latents", None))
         if latents is not None and latents.shape[1] > 0:
-            axes[1, i].plot(latents[:, 0], color=color, alpha=0.9, label="Latent 1 ($z_0$)")
+            axes[1, i].plot(
+                latents[:, 0], color=color, alpha=0.9, label="Latent 1 ($z_0$)"
+            )
             if latents.shape[1] > 1:
-                axes[1, i].plot(latents[:, 1], color=color, alpha=0.4, label="Latent 2 ($z_1$)")
+                axes[1, i].plot(
+                    latents[:, 1], color=color, alpha=0.4, label="Latent 2 ($z_1$)"
+                )
             axes[1, i].set_title(f"Latent Vectors - {name}")
             axes[1, i].set_xlabel("Time step")
             axes[1, i].set_ylabel("Latent Value")

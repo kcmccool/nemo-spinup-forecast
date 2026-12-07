@@ -64,201 +64,216 @@ class DirectForecaster(BaseForecaster):
         The ``predict`` method is expected to optionally accept
         ``return_std=True`` and return a tuple ``(y_hat, y_hat_std)`` if
         supported.
+
+    Attributes
+    ----------
+    regressor : object
+        Stored reference to the provided regressor.
     """
 
     def __init__(self, regressor):
+        """
+        Initialize the direct forecaster.
+
+        Parameters
+        ----------
+        regressor : object
+            See class docstring.
+        """
         self.regressor = regressor
 
     def apply_forecast(self, y_train, x_train, x_pred):
-        """Fit the regressor and make direct predictions."""
+        """
+        Fit the regressor and make direct predictions.
+
+        Parameters
+        ----------
+        y_train : array-like
+            Training target series.
+        x_train : array-like
+            Training features corresponding to `y_train`.
+        x_pred : array-like
+            Feature matrix for which to obtain predictions.
+
+        Returns
+        -------
+        tuple
+            ``(y_hat, y_hat_std)`` where:
+
+            * **y_hat** : ndarray
+                Predicted values for `x_pred`.
+            * **y_hat_std** : ndarray or None
+                Predicted standard deviations if the underlying regressor
+                supports ``return_std=True``; otherwise ``None``.
+
+        Notes
+        -----
+        This method assumes the wrapped regressor's ``predict`` method supports
+        the ``return_std`` argument. If it does not, an exception will be raised.
+        """
         self.regressor.fit(x_train, y_train)
+
         y_hat, y_hat_std = self.regressor.predict(x_pred, return_std=True)
+
         return y_hat, y_hat_std
 
-class NCACellUpdate(nn.Module):
-    """Local cellular update rule combining perception stencils and MLP adaptation."""
 
-    def __init__(self, channels: int, hidden_dim: int = 128):
-        super().__init__()
-        self.channels = channels
-        perception_channels = channels * 3
-        
-        self.net = nn.Sequential(
-            nn.Conv2d(perception_channels, hidden_dim, kernel_size=(1, 1)),
-            nn.ReLU(),
-            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=(1, 1)),
-            nn.ReLU(),
-            nn.Conv2d(hidden_dim, channels, kernel_size=(1, 1), bias=False)
+class RecursiveForecaster(BaseForecaster):
+    """
+    Forecaster that uses a recursive strategy for multi-step predictions.
+
+    Parameters
+    ----------
+    regressor : object
+        A scikit-learn compatible regressor.
+    lags : int, default=10
+        Number of lagged values of the target to include as features.
+    window_size : int, default=10
+        Size of the rolling window used to compute additional statistics.
+
+    Attributes
+    ----------
+    regressor : object
+        Stored reference to the provided regressor.
+    lags : int
+        Number of lags used in forecasting.
+    window_size : int
+        Rolling window size for feature engineering.
+    """
+
+    def __init__(self, regressor, lags=10, window_size=10):
+        """
+        Initialize the recursive forecaster.
+
+        Parameters
+        ----------
+        regressor : object
+            See class docstring.
+        lags : int, default=10
+            See class docstring.
+        window_size : int, default=10
+            See class docstring.
+        """
+        self.regressor = regressor
+        self.lags = lags
+        self.window_size = window_size
+
+    def apply_forecast(self, y_train, _x_train, x_pred):
+        """
+        Fit a recursive forecaster using the provided regressor.
+
+        Parameters
+        ----------
+        y_train : array-like
+            Training target series.
+        _x_train : array-like
+            Not used in this recursive implementation.
+        x_pred : array-like
+            Feature matrix whose first dimension determines the number of
+            forecast steps.
+
+        Returns
+        -------
+        tuple
+            ``(y_hat, y_hat_std)`` where:
+
+            * **y_hat** : ndarray
+                Predicted values for ``x_pred.shape[0]`` periods.
+            * **y_hat_std** : ndarray
+                Placeholder equal to ``y_hat`` since the recursive strategy
+                does not compute prediction intervals.
+
+        Notes
+        -----
+        - Rolling features are created with simple statistics (currently only
+          mean) over the specified `window_size`.
+        - Standard deviation estimates are not provided by
+          :class:`skforecast.ForecasterRecursive`; therefore `y_hat` is reused
+          as a placeholder.
+        """
+        # Create rolling features for the forecaster
+        window_features = RollingFeatures(stats=["mean"], window_sizes=self.window_size)
+
+        # Initialize the forecaster with the regressor
+        forecaster = ForecasterRecursive(
+            regressor=self.regressor,
+            lags=self.lags,
+            window_features=window_features,
         )
-        nn.init.zeros_(self.net[-1].weight)
 
-    def perceive(self, x):
-        b, c, h, w = x.shape
-        device = x.device
-        sobel_x = torch.tensor([[-1, 0, 1]], dtype=torch.float32, device=device).view(1, 1, 1, 3).repeat(c, 1, 1, 1)
-        x_padded = F.pad(x, (1, 1, 0, 0), mode='replicate')
-        grad_x = F.conv2d(x_padded, sobel_x, groups=c)
-        grad_y = torch.zeros_like(x)
-        return torch.cat([x, grad_x, grad_y], dim=1)
+        # Fit on the training series
+        forecaster.fit(pd.Series(y_train))
 
-    def forward(self, x, mask=None):
-        perceived = self.perceive(x)
-        update = self.net(perceived)
-        if mask is not None:
-            update = update * mask
-        return update
+        # Predict the specified steps
+        steps = x_pred.shape[0]
+        y_hat = forecaster.predict(steps=steps)
 
-
-class NCAStatePool:
-    """Checkpoint pool (Replay Buffer) for long-term NCA stability."""
-
-    def __init__(self, capacity: int = 512):
-        self.capacity = capacity
-        self.pool = []
-
-    def sample(self, batch_size: int, default_tensor: torch.Tensor) -> torch.Tensor:
-        if len(self.pool) < batch_size:
-            return default_tensor.clone()
-        indices = [torch.randint(0, len(self.pool), (1,)).item() for _ in range(batch_size)]
-        return torch.stack([self.pool[i] for i in indices], dim=0)
-
-    def push(self, tensors: torch.Tensor):
-        for tensor in tensors:
-            if len(self.pool) >= self.capacity:
-                self.pool.pop(torch.randint(0, len(self.pool), (1,)).item())
-            self.pool.append(tensor.detach().clone())
-
-
-class NCAForecaster(BaseForecaster):
-    """Neural Cellular Automata time-series forecaster conforming to the BaseForecaster interface."""
-
-    def __init__(
-        self,
-        hidden_dim: int = 64,
-        update_probability: float = 0.5,
-        seq_len: int = 12,
-        epochs: int = 200,
-        lr: float = 1e-3,
-        overflow_weight: float = 100.0,
-        pool_capacity: int = 512,
-        device: str = None,
-    ):
-        self.hidden_dim = hidden_dim
-        self.update_probability = update_probability
-        self.seq_len = seq_len
-        self.epochs = epochs
-        self.lr = lr
-        self.overflow_weight = overflow_weight
-        self.pool_capacity = pool_capacity
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-
-    def apply_forecast(self, y_train, x_train, x_pred):
-        y_train_arr = np.asarray(y_train, dtype=np.float32)
-        if y_train_arr.ndim == 1:
-            y_train_arr = y_train_arr[:, None]
-            is_1d = True
-        else:
-            is_1d = False
-
-        train_len = len(y_train_arr)
-        pred_len = len(x_pred)
-        feature_dim = y_train_arr.shape[1]
-
-        actual_seq_len = min(self.seq_len, train_len - 1)
-        if actual_seq_len < 2:
-            actual_seq_len = max(1, train_len - 1)
-
-        X_seq, Y_seq = [], []
-        for i in range(train_len - actual_seq_len):
-            X_seq.append(y_train_arr[i : i + actual_seq_len])
-            Y_seq.append(y_train_arr[i + actual_seq_len])
-
-        if len(X_seq) == 0:
-            X_seq = [y_train_arr[:-1]]
-            Y_seq = [y_train_arr[-1]]
-
-        X_tensor = torch.tensor(np.array(X_seq), dtype=torch.float32, device=self.device).permute(0, 2, 1).unsqueeze(2)
-        Y_tensor = torch.tensor(np.array(Y_seq), dtype=torch.float32, device=self.device)
-
-        cell_update = NCACellUpdate(channels=feature_dim, hidden_dim=self.hidden_dim).to(self.device)
-        state_pool = NCAStatePool(capacity=self.pool_capacity)
-
-        optimizer = torch.optim.Adam(cell_update.parameters(), lr=self.lr)
-        criterion = nn.MSELoss()
-
-        cell_update.train()
-        for epoch in range(self.epochs):
-            optimizer.zero_grad()
-            batch_size = X_tensor.shape[0]
-            current_state = state_pool.sample(batch_size, X_tensor).to(self.device)
-
-            delta = cell_update(current_state)
-            if self.update_probability < 1.0:
-                update_mask = (torch.rand(batch_size, 1, 1, actual_seq_len, device=self.device) < self.update_probability).float()
-                delta = delta * update_mask
-
-            next_state_grid = current_state + delta
-            y_pred_train = next_state_grid[..., -1]
-
-            loss_mse = criterion(y_pred_train, Y_tensor)
-            loss_overflow = torch.mean(torch.abs(next_state_grid - torch.clamp(next_state_grid, -1.0, 1.0)))
-            loss = loss_mse + self.overflow_weight * loss_overflow
-
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(cell_update.parameters(), max_norm=1.0)
-            optimizer.step()
-
-            state_pool.push(next_state_grid.detach())
-
-        cell_update.eval()
-        with torch.no_grad():
-            current_seq = torch.tensor(
-                y_train_arr[-actual_seq_len:][None, :, :],
-                dtype=torch.float32,
-                device=self.device
-            ).permute(0, 2, 1).unsqueeze(2)
-
-            forecasts = []
-            for _ in range(pred_len):
-                delta = cell_update(current_seq)
-                current_seq = current_seq + delta
-                next_val = current_seq[..., -1]
-                forecasts.append(next_val.squeeze(2).permute(0, 2, 1).cpu().numpy())
-
-                next_val_expanded = next_val.unsqueeze(3)
-                current_seq = torch.cat([current_seq[..., 1:], next_val_expanded], dim=3)
-
-            y_hat = np.concatenate(forecasts, axis=0)
-
-        with torch.no_grad():
-            y_hat_train_list = []
-            for i in range(train_len):
-                if i < actual_seq_len:
-                    y_hat_train_list.append(y_train_arr[i])
-                else:
-                    seq_slice = torch.tensor(
-                        y_train_arr[i - actual_seq_len:i][None, :, :],
-                        dtype=torch.float32,
-                        device=self.device
-                    ).permute(0, 2, 1).unsqueeze(2)
-                    delta = cell_update(seq_slice)
-                    pred = (seq_slice + delta)[..., -1].squeeze(2).permute(0, 2, 1).cpu().numpy()[0]
-                    y_hat_train_list.append(pred)
-            y_train_pred_arr = np.array(y_hat_train_list)
-            residual_std = np.std(y_train_arr - y_train_pred_arr, axis=0)
-
-        y_hat_std = np.tile(residual_std, (pred_len, 1))
-
-        if is_1d:
-            y_hat = y_hat.flatten()
-            y_hat_std = y_hat_std.flatten()
+        # Recursive forecaster does not return standard deviation for each point
+        # Use y_hat as a placeholder for std
+        y_hat_std = y_hat
 
         return y_hat, y_hat_std
+
+
+def create_gp_regressor(
+    data_length=45,
+    trend_scale=0.1,
+    irregularities_scale=10.0,
+    noise_scale=2.0,
+    optimize_restarts=8,
+    random_seed=42,
+):
+    """
+    Create a Gaussian Process regressor with basic parameter configuration.
+
+    Parameters
+    ----------
+    data_length : int, default=45
+        Length of the data, used to scale kernel parameters
+    trend_scale : float, default=0.1
+        Scaling factor for the trend kernel
+    irregularities_scale : float, default=10.0
+        Scaling factor for the irregularities kernel
+    noise_scale : float, default=2.0
+        Scaling factor for the noise kernel
+    optimize_restarts : int, default=8
+        Number of restarts for the optimizer
+    random_seed : int, default=42
+        Random seed for reproducibility
+
+    Returns
+    -------
+    GaussianProcessRegressor
+        Configured Gaussian Process regressor
+    """
+    # Scale factor based on data length
+    scale_factor = 5.0 / data_length
+
+    # Long-term trend kernel (linear behavior)
+    trend_kernel = trend_scale * DotProduct(sigma_0=0.0)
+
+    # Periodic kernel for irregularities
+    irregularities_kernel = irregularities_scale * ExpSineSquared(
+        length_scale=scale_factor, periodicity=scale_factor
+    )
+
+    # Noise kernel
+    noise_kernel = noise_scale * WhiteKernel(noise_level=1.0)
+
+    # Combine kernels
+    kernel = irregularities_kernel + noise_kernel + trend_kernel
+
+    return GaussianProcessRegressor(
+        kernel=kernel,
+        normalize_y=True,
+        n_restarts_optimizer=optimize_restarts,
+        random_state=random_seed,
+    )
 
 
 class SpectralConv1d(nn.Module):
     """1D Fourier Spectral Convolution layer for frequency-domain processing."""
-    
+
     def __init__(self, in_channels: int, out_channels: int, num_modes: int):
         super().__init__()
         self.in_channels = in_channels
@@ -266,21 +281,31 @@ class SpectralConv1d(nn.Module):
         self.num_modes = num_modes
 
         scale = 1.0 / (in_channels * out_channels)
-        self.weights_real = nn.Parameter(scale * torch.randn(in_channels, out_channels, num_modes))
-        self.weights_imag = nn.Parameter(scale * torch.randn(in_channels, out_channels, num_modes))
+        self.weights_real = nn.Parameter(
+            scale * torch.randn(in_channels, out_channels, num_modes)
+        )
+        self.weights_imag = nn.Parameter(
+            scale * torch.randn(in_channels, out_channels, num_modes)
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batchsize = x.shape[0]
-        
+
         # Compute 1D Fast Fourier Transform
         x_ft = torch.fft.rfft(x)
 
         # Initialize output Fourier modes
-        out_ft = torch.zeros(batchsize, self.out_channels, x.size(-1), dtype=torch.complex64, device=x.device)
-        
+        out_ft = torch.zeros(
+            batchsize,
+            self.out_channels,
+            x.size(-1),
+            dtype=torch.complex64,
+            device=x.device,
+        )
+
         modes = min(self.num_modes, x_ft.size(-1))
         w = torch.complex(self.weights_real[..., :modes], self.weights_imag[..., :modes])
-        
+
         # Multiply relevant Fourier modes
         out_ft[..., :modes] = torch.einsum("bix,iom->box", x_ft[..., :modes], w)
 
@@ -304,16 +329,18 @@ class FNO1dBlock(nn.Module):
 class FNOModel(nn.Module):
     """Full 1D FNO Architecture for sequence-to-next-step mapping."""
 
-    def __init__(self, feature_dim: int, hidden_dim: int, num_modes: int, num_layers: int):
+    def __init__(
+        self, feature_dim: int, hidden_dim: int, num_modes: int, num_layers: int
+    ):
         super().__init__()
         self.lift = nn.Conv1d(feature_dim, hidden_dim, 1)
-        self.fno_layers = nn.ModuleList([
-            FNO1dBlock(hidden_dim, num_modes) for _ in range(num_layers)
-        ])
+        self.fno_layers = nn.ModuleList(
+            [FNO1dBlock(hidden_dim, num_modes) for _ in range(num_layers)]
+        )
         self.proj = nn.Sequential(
             nn.Conv1d(hidden_dim, hidden_dim, 1),
             nn.GELU(),
-            nn.Conv1d(hidden_dim, feature_dim, 1)
+            nn.Conv1d(hidden_dim, feature_dim, 1),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -351,13 +378,13 @@ class FNOForecaster(BaseForecaster):
     def apply_forecast(self, y_train, x_train, x_pred):
         """Fit 1D FNO on training series and autoregressively forecast for x_pred steps."""
         y_train_arr = np.asarray(y_train, dtype=np.float32)
-        
+
         if y_train_arr.ndim == 1:
             y_train_arr = y_train_arr[:, None]
             is_1d = True
         else:
             is_1d = False
-            
+
         train_len = len(y_train_arr)
         pred_len = len(x_pred)
         feature_dim = y_train_arr.shape[1]
@@ -384,7 +411,7 @@ class FNOForecaster(BaseForecaster):
             feature_dim=feature_dim,
             hidden_dim=self.hidden_dim,
             num_modes=self.num_modes,
-            num_layers=self.num_layers
+            num_layers=self.num_layers,
         ).to(self.device)
 
         optimizer = torch.optim.Adam(model.parameters(), lr=self.lr)
@@ -401,9 +428,15 @@ class FNOForecaster(BaseForecaster):
             loss.backward()
             optimizer.step()
 
-            if (epoch + 1) % log_interval == 0 or epoch == 0 or (epoch + 1) == self.epochs:
+            if (
+                (epoch + 1) % log_interval == 0
+                or epoch == 0
+                or (epoch + 1) == self.epochs
+            ):
                 progress = ((epoch + 1) / self.epochs) * 100
-                print(f"[FNO] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | MSE Loss: {loss.item():.6f}")
+                print(
+                    f"[FNO] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | MSE Loss: {loss.item():.6f}"
+                )
 
         # Autoregressive Forecasting Pass
         model.eval()
@@ -411,16 +444,18 @@ class FNOForecaster(BaseForecaster):
             current_seq = torch.tensor(
                 y_train_arr[-actual_seq_len:][None, :, :],
                 dtype=torch.float32,
-                device=self.device
+                device=self.device,
             )
 
             forecasts = []
             for _ in range(pred_len):
                 next_val = model(current_seq)  # shape: (1, feature_dim)
                 forecasts.append(next_val.cpu().numpy())
-                
+
                 next_val_expanded = next_val.unsqueeze(1)
-                current_seq = torch.cat([current_seq[:, 1:, :], next_val_expanded], dim=1)
+                current_seq = torch.cat(
+                    [current_seq[:, 1:, :], next_val_expanded], dim=1
+                )
 
             y_hat = np.concatenate(forecasts, axis=0)
 
@@ -431,7 +466,11 @@ class FNOForecaster(BaseForecaster):
                 if i < actual_seq_len:
                     y_hat_train_list.append(y_train_arr[i])
                 else:
-                    seq_slice = torch.tensor(y_train_arr[i - actual_seq_len:i][None, :, :], dtype=torch.float32, device=self.device)
+                    seq_slice = torch.tensor(
+                        y_train_arr[i - actual_seq_len : i][None, :, :],
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
                     pred = model(seq_slice).cpu().numpy()[0]
                     y_hat_train_list.append(pred)
             y_train_pred_arr = np.array(y_hat_train_list)
@@ -448,33 +487,36 @@ class FNOForecaster(BaseForecaster):
 
 class DeepKoopmanModel(nn.Module):
     """
-    Neural network module implementing the Deep Koopman architecture with 
+    Neural network module implementing the Deep Koopman architecture with
     nonlinear encoder/decoder mappings and a constrained linear transition operator K.
     """
+
     def __init__(self, state_dim: int, lift_dim: int, hidden_dim: int = 64):
         super().__init__()
         self.state_dim = state_dim
         self.lift_dim = lift_dim
-        
+
         # Nonlinear Observable Encoder
         self.encoder = nn.Sequential(
             nn.Linear(state_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
-            nn.Linear(hidden_dim, lift_dim)
+            nn.Linear(hidden_dim, lift_dim),
         )
-        
+
         # Nonlinear Observable Decoder
         self.decoder = nn.Sequential(
             nn.Linear(lift_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
-            nn.Linear(hidden_dim, state_dim)
+            nn.Linear(hidden_dim, state_dim),
         )
-        
-        # Linear transition operator K (lift_dim x lift_dim) 
+
+        # Linear transition operator K (lift_dim x lift_dim)
         # Initialized close to a stable contraction mapping
-        self.K = nn.Parameter(torch.eye(lift_dim) * 0.95 + torch.randn(lift_dim, lift_dim) * 0.01)
+        self.K = nn.Parameter(
+            torch.eye(lift_dim) * 0.95 + torch.randn(lift_dim, lift_dim) * 0.01
+        )
 
     def forward(self, x_history: torch.Tensor, pred_steps: int = 1) -> torch.Tensor:
         """
@@ -485,18 +527,18 @@ class DeepKoopmanModel(nn.Module):
         """
         x_last = x_history[:, -1, :]  # (batch_size, state_dim)
         g_current = self.encoder(x_last)  # (batch_size, lift_dim)
-        
+
         predictions = []
         for _ in range(pred_steps):
             g_current = torch.matmul(g_current, self.K.T)
             x_pred = self.decoder(g_current)
             predictions.append(x_pred.unsqueeze(1))
-            
+
         return torch.cat(predictions, dim=1)
 
     def compute_stability_loss(self) -> torch.Tensor:
         """
-        Computes spectral radius penalty to guarantee ρ(K) <= 1.0, 
+        Computes spectral radius penalty to guarantee ρ(K) <= 1.0,
         preventing exponential explosion during multi-step rollouts.
         """
         eigvals = torch.linalg.eigvals(self.K)
@@ -526,22 +568,20 @@ class DeepKoopmanForecaster(BaseForecaster):
     def apply_forecast(self, y_train, x_train, x_pred):
         """Fit Stable Deep Koopman operator on training data and forecast linearly in the lifted space."""
         y_train_arr = np.asarray(y_train, dtype=np.float32)
-        
+
         if y_train_arr.ndim == 1:
             y_train_arr = y_train_arr[:, None]
             is_1d = True
         else:
             is_1d = False
-            
+
         train_len = len(y_train_arr)
         pred_len = len(x_pred)
         feature_dim = y_train_arr.shape[1]
 
         # Initialize Stable Deep Koopman Model
         model = DeepKoopmanModel(
-            state_dim=feature_dim,
-            lift_dim=self.lift_dim,
-            hidden_dim=self.hidden_dim
+            state_dim=feature_dim, lift_dim=self.lift_dim, hidden_dim=self.hidden_dim
         ).to(self.device)
 
         optimizer = torch.optim.Adam(model.parameters(), lr=self.lr)
@@ -550,33 +590,39 @@ class DeepKoopmanForecaster(BaseForecaster):
 
         # Training Loop: Jointly optimize reconstruction, linear dynamics, and spectral stability
         model.train()
-        print(f"--- [DeepKoopmanForecaster] Starting Training ({self.epochs} Epochs) ---")
+        print(
+            f"--- [DeepKoopmanForecaster] Starting Training ({self.epochs} Epochs) ---"
+        )
         log_interval = max(1, self.epochs // 10)
         for epoch in range(self.epochs):
             optimizer.zero_grad()
-            
+
             # Lift all time steps
             g = model.encoder(y_tensor)  # Shape: (train_len, lift_dim)
-            
+
             # Predict next step in lifted space using linear operator K: g_{t+1} = g_t @ K.T
             g_next_pred = torch.matmul(g[:-1], model.K.T)
             g_next_true = g[1:]
-            
+
             # Reconstruct original states
             y_reconstructed = model.decoder(g)
-            
+
             # Combined Loss Components
             loss_recon = criterion(y_reconstructed, y_tensor)
             loss_dynamics = criterion(g_next_pred, g_next_true)
             loss_stability = model.compute_stability_loss()
-            
+
             loss = loss_recon + loss_dynamics + (self.alpha * loss_stability)
-            
+
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
-            if (epoch + 1) % log_interval == 0 or epoch == 0 or (epoch + 1) == self.epochs:
+            if (
+                (epoch + 1) % log_interval == 0
+                or epoch == 0
+                or (epoch + 1) == self.epochs
+            ):
                 progress = ((epoch + 1) / self.epochs) * 100
                 print(
                     f"[DeepKoopman] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | "
@@ -588,8 +634,12 @@ class DeepKoopmanForecaster(BaseForecaster):
         model.eval()
         with torch.no_grad():
             seq_len = min(10, train_len)
-            x_history = y_tensor[-seq_len:].unsqueeze(0)  # Shape: (1, seq_len, feature_dim)
-            y_hat_tensor = model(x_history, pred_steps=pred_len)  # Shape: (1, pred_len, feature_dim)
+            x_history = y_tensor[-seq_len:].unsqueeze(
+                0
+            )  # Shape: (1, seq_len, feature_dim)
+            y_hat_tensor = model(
+                x_history, pred_steps=pred_len
+            )  # Shape: (1, pred_len, feature_dim)
             y_hat = y_hat_tensor.squeeze(0).cpu().numpy()
 
         # Estimate residual standard deviation for variance/uncertainty output
@@ -631,13 +681,13 @@ class RNNForecaster(BaseForecaster):
     def apply_forecast(self, y_train, x_train, x_pred):
         """Fit RNN on training series and autoregressively forecast for x_pred steps."""
         y_train_arr = np.asarray(y_train, dtype=np.float32)
-        
+
         if y_train_arr.ndim == 1:
             y_train_arr = y_train_arr[:, None]
             is_1d = True
         else:
             is_1d = False
-            
+
         train_len = len(y_train_arr)
         pred_len = len(x_pred)
         feature_dim = y_train_arr.shape[1]
@@ -662,10 +712,14 @@ class RNNForecaster(BaseForecaster):
 
         # Build RNN Module
         if self.cell_type == "gru":
-            self.rnn = nn.GRU(feature_dim, self.hidden_dim, self.num_layers, batch_first=True).to(self.device)
+            self.rnn = nn.GRU(
+                feature_dim, self.hidden_dim, self.num_layers, batch_first=True
+            ).to(self.device)
         else:
-            self.rnn = nn.LSTM(feature_dim, self.hidden_dim, self.num_layers, batch_first=True).to(self.device)
-            
+            self.rnn = nn.LSTM(
+                feature_dim, self.hidden_dim, self.num_layers, batch_first=True
+            ).to(self.device)
+
         self.linear = nn.Linear(self.hidden_dim, feature_dim).to(self.device)
 
         optimizer = torch.optim.Adam(
@@ -676,7 +730,9 @@ class RNNForecaster(BaseForecaster):
 
         # Training loop
         self.rnn.train()
-        print(f"--- [RNNForecaster ({self.cell_type.upper()})] Starting Training ({self.epochs} Epochs) ---")
+        print(
+            f"--- [RNNForecaster ({self.cell_type.upper()})] Starting Training ({self.epochs} Epochs) ---"
+        )
         log_interval = max(1, self.epochs // 10)
         for epoch in range(self.epochs):
             optimizer.zero_grad()
@@ -687,9 +743,15 @@ class RNNForecaster(BaseForecaster):
             loss.backward()
             optimizer.step()
 
-            if (epoch + 1) % log_interval == 0 or epoch == 0 or (epoch + 1) == self.epochs:
+            if (
+                (epoch + 1) % log_interval == 0
+                or epoch == 0
+                or (epoch + 1) == self.epochs
+            ):
                 progress = ((epoch + 1) / self.epochs) * 100
-                print(f"[RNN ({self.cell_type.upper()})] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | MSE Loss: {loss.item():.6f}")
+                print(
+                    f"[RNN ({self.cell_type.upper()})] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | MSE Loss: {loss.item():.6f}"
+                )
 
         # Autoregressive Forecasting for pred_len steps
         self.rnn.eval()
@@ -697,7 +759,7 @@ class RNNForecaster(BaseForecaster):
             current_seq = torch.tensor(
                 y_train_arr[-actual_seq_len:][None, :, :],
                 dtype=torch.float32,
-                device=self.device
+                device=self.device,
             )
 
             forecasts = []
@@ -705,9 +767,11 @@ class RNNForecaster(BaseForecaster):
                 out, _ = self.rnn(current_seq)
                 next_val = self.linear(out[:, -1, :])
                 forecasts.append(next_val.cpu().numpy())
-                
+
                 next_val_expanded = next_val.unsqueeze(1)
-                current_seq = torch.cat([current_seq[:, 1:, :], next_val_expanded], dim=1)
+                current_seq = torch.cat(
+                    [current_seq[:, 1:, :], next_val_expanded], dim=1
+                )
 
             y_hat = np.concatenate(forecasts, axis=0)
 
@@ -718,7 +782,11 @@ class RNNForecaster(BaseForecaster):
                 if i < actual_seq_len:
                     y_hat_train_list.append(y_train_arr[i])
                 else:
-                    seq_slice = torch.tensor(y_train_arr[i - actual_seq_len:i][None, :, :], dtype=torch.float32, device=self.device)
+                    seq_slice = torch.tensor(
+                        y_train_arr[i - actual_seq_len : i][None, :, :],
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
                     out, _ = self.rnn(seq_slice)
                     pred = self.linear(out[:, -1, :]).cpu().numpy()[0]
                     y_hat_train_list.append(pred)
@@ -750,7 +818,9 @@ class ODEVectorField(nn.Module):
 
     def forward(self, t: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
         # Robustly broadcast scalar/0D tensor time 't' across batch dimension
-        t_vec = torch.full((h.shape[0], 1), fill_value=t.item(), device=h.device, dtype=h.dtype)
+        t_vec = torch.full(
+            (h.shape[0], 1), fill_value=t.item(), device=h.device, dtype=h.dtype
+        )
         return self.net(torch.cat([h, t_vec], dim=-1))
 
 
@@ -778,14 +848,14 @@ class NeuralODEForecaster(BaseForecaster):
     def apply_forecast(self, y_train, x_train, x_pred):
         """Fit Neural ODE on training series and forecast for x_pred steps."""
         y_train_arr = np.asarray(y_train, dtype=np.float32)
-        
+
         # Preserve 1D vs 2D structure (e.g., latent components)
         if y_train_arr.ndim == 1:
             y_train_arr = y_train_arr[:, None]  # Shape: (T, 1)
             is_1d = True
         else:
             is_1d = False
-            
+
         train_len = len(x_train)
         pred_len = len(x_pred)
         feature_dim = y_train_arr.shape[1]
@@ -793,11 +863,15 @@ class NeuralODEForecaster(BaseForecaster):
         # 1. Independent Time Grid: Train on [0, 1], forecast past t = 1.0
         dt = 1.0 / max(train_len - 1, 1)
         t_train_grid = np.linspace(0.0, 1.0, train_len, dtype=np.float32)
-        t_pred_grid = np.linspace(1.0 + dt, 1.0 + dt * pred_len, pred_len, dtype=np.float32)
-        
+        t_pred_grid = np.linspace(
+            1.0 + dt, 1.0 + dt * pred_len, pred_len, dtype=np.float32
+        )
+
         t_train = torch.tensor(t_train_grid, device=self.device)
-        t_full = torch.tensor(np.concatenate([t_train_grid, t_pred_grid]), device=self.device)
-        
+        t_full = torch.tensor(
+            np.concatenate([t_train_grid, t_pred_grid]), device=self.device
+        )
+
         y_train_t = torch.tensor(y_train_arr, dtype=torch.float32, device=self.device)
 
         # Architectural Encoder / Decoder Modules
@@ -806,13 +880,17 @@ class NeuralODEForecaster(BaseForecaster):
         readout = nn.Linear(self.hidden_dim, feature_dim).to(self.device)
 
         optimizer = torch.optim.Adam(
-            list(encoder.parameters()) + list(func.parameters()) + list(readout.parameters()),
+            list(encoder.parameters())
+            + list(func.parameters())
+            + list(readout.parameters()),
             lr=self.lr,
         )
         criterion = nn.MSELoss()
 
         # Initial condition h0 from first observed target state y(0)
-        y0_input = torch.tensor(y_train_arr[0:1], dtype=torch.float32, device=self.device)  # Shape: (1, feature_dim)
+        y0_input = torch.tensor(
+            y_train_arr[0:1], dtype=torch.float32, device=self.device
+        )  # Shape: (1, feature_dim)
 
         # 2. Training Loop
         print(f"--- [NeuralODEForecaster] Starting Training ({self.epochs} Epochs) ---")
@@ -820,7 +898,7 @@ class NeuralODEForecaster(BaseForecaster):
         for epoch in range(self.epochs):
             optimizer.zero_grad()
             h0 = encoder(y0_input)  # Shape: (1, hidden_dim)
-            
+
             # Solve ODE trajectory across training horizon
             h_traj = odeint(
                 func,
@@ -836,9 +914,15 @@ class NeuralODEForecaster(BaseForecaster):
             loss.backward()
             optimizer.step()
 
-            if (epoch + 1) % log_interval == 0 or epoch == 0 or (epoch + 1) == self.epochs:
+            if (
+                (epoch + 1) % log_interval == 0
+                or epoch == 0
+                or (epoch + 1) == self.epochs
+            ):
                 progress = ((epoch + 1) / self.epochs) * 100
-                print(f"[NeuralODE] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | MSE Loss: {loss.item():.6f}")
+                print(
+                    f"[NeuralODE] Epoch [{epoch + 1:4d}/{self.epochs}] ({progress:5.1f}%) | MSE Loss: {loss.item():.6f}"
+                )
 
         # 3. Forecast Pass
         with torch.no_grad():
@@ -855,7 +939,9 @@ class NeuralODEForecaster(BaseForecaster):
             y_hat = y_hat_full[train_len:]  # Extract out-of-sample steps
 
         # Estimate residual standard deviation for variance/uncertainty output
-        residual_std = np.std(y_train_arr - y_hat_full[:train_len].reshape(y_train_arr.shape), axis=0)
+        residual_std = np.std(
+            y_train_arr - y_hat_full[:train_len].reshape(y_train_arr.shape), axis=0
+        )
         y_hat_std = np.tile(residual_std, (pred_len, 1))
 
         if is_1d:
@@ -863,87 +949,6 @@ class NeuralODEForecaster(BaseForecaster):
             y_hat_std = y_hat_std.flatten()
 
         return y_hat, y_hat_std
-
-
-class RecursiveForecaster(BaseForecaster):
-    """Forecaster that uses a recursive strategy for multi-step predictions."""
-
-    def __init__(self, regressor, lags=10, window_size=10):
-        self.regressor = regressor
-        self.lags = lags
-        self.window_size = window_size
-
-    def apply_forecast(self, y_train, _x_train, x_pred):
-        """Fit a recursive forecaster using the provided regressor."""
-        window_features = RollingFeatures(
-            stats=["mean"], window_sizes=self.window_size
-        )
-
-        forecaster = ForecasterRecursive(
-            regressor=self.regressor,
-            lags=self.lags,
-            window_features=window_features,
-        )
-
-        forecaster.fit(pd.Series(y_train))
-        steps = x_pred.shape[0]
-        y_hat = forecaster.predict(steps=steps)
-        y_hat_std = y_hat
-
-        return y_hat, y_hat_std
-
-
-class RecursiveForecaster(BaseForecaster):
-    """Forecaster that uses a recursive strategy for multi-step predictions."""
-
-    def __init__(self, regressor, lags=10, window_size=10):
-        self.regressor = regressor
-        self.lags = lags
-        self.window_size = window_size
-
-    def apply_forecast(self, y_train, _x_train, x_pred):
-        """Fit a recursive forecaster using the provided regressor."""
-        window_features = RollingFeatures(
-            stats=["mean"], window_sizes=self.window_size
-        )
-
-        forecaster = ForecasterRecursive(
-            regressor=self.regressor,
-            lags=self.lags,
-            window_features=window_features,
-        )
-
-        forecaster.fit(pd.Series(y_train))
-        steps = x_pred.shape[0]
-        y_hat = forecaster.predict(steps=steps)
-        y_hat_std = y_hat
-
-        return y_hat, y_hat_std
-
-
-def create_gp_regressor(
-    data_length=45,
-    trend_scale=0.1,
-    irregularities_scale=10.0,
-    noise_scale=2.0,
-    optimize_restarts=8,
-    random_seed=42,
-):
-    """Create a Gaussian Process regressor with basic parameter configuration."""
-    scale_factor = 5.0 / data_length
-    trend_kernel = trend_scale * DotProduct(sigma_0=0.0)
-    irregularities_kernel = irregularities_scale * ExpSineSquared(
-        length_scale=scale_factor, periodicity=scale_factor
-    )
-    noise_kernel = noise_scale * WhiteKernel(noise_level=1.0)
-    kernel = irregularities_kernel + noise_kernel + trend_kernel
-
-    return GaussianProcessRegressor(
-        kernel=kernel,
-        normalize_y=True,
-        n_restarts_optimizer=optimize_restarts,
-        random_state=random_seed,
-    )
 
 
 # --- Instantiations ---
@@ -954,9 +959,11 @@ gp_forecaster = DirectForecaster(create_gp_regressor())
 neural_ode_forecaster = NeuralODEForecaster()
 rnn_forecaster = RNNForecaster(cell_type="lstm", seq_len=10, epochs=200)
 deep_koopman_forecaster = DeepKoopmanForecaster(lift_dim=64, epochs=200)
-fno_forecaster = FNOForecaster(hidden_dim=32, num_modes=8, num_layers=2, seq_len=12, epochs=200)
-nca_forecaster = NCAForecaster(hidden_dim=64, seq_len=12, epochs=200)
-# --- Forecaster Registry ---
+fno_forecaster = FNOForecaster(
+    hidden_dim=32, num_modes=8, num_layers=2, seq_len=12, epochs=200
+)
+
+# Creates a dictionary of Dict[classname -> class instance] key, value pairs
 forecast_techniques = {
     "GaussianProcessForecaster": gp_forecaster,
     "GaussianProcessRecursiveForecaster": gp_recursive_forecaster,
@@ -964,5 +971,4 @@ forecast_techniques = {
     "RNNForecaster": rnn_forecaster,
     "FNOForecaster": fno_forecaster,
     "DeepKoopmanForecaster": deep_koopman_forecaster,
-    "NCAForecaster": nca_forecaster
 }

@@ -49,47 +49,55 @@ class DimensionalityReduction(ABC):
     def set_from_simulation(self):
         """Attach metadata (shape, scaling, etc.) from a Simulation object."""
 
+
 # ============= PyTorch Convolutional Autoencoder Network Architecture =============
 class ConvVAE(nn.Module):
     """
-    A foundational Convolutional Variational Autoencoder layout 
+    A foundational Convolutional Variational Autoencoder layout
     tailored dynamically for structural spatial grid fields.
     """
-    def __init__(self, latent_dim: int, in_channels: int = 1, in_shape: tuple = (199, 62)):
+
+    def __init__(
+        self, latent_dim: int, in_channels: int = 1, in_shape: tuple = (199, 62)
+    ):
         super().__init__()
         self.latent_dim = latent_dim
         self.in_channels = in_channels
         self.in_shape = tuple(in_shape)
-        
+
         # 1. Encoder network block
         self.encoder_conv = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=3, stride=2, padding=1),  
+            nn.Conv2d(in_channels, 32, kernel_size=3, stride=2, padding=1),
             nn.ReLU(),
             nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
-            nn.ReLU()
+            nn.ReLU(),
         )
-        
+
         # Track the exact dynamic output shape of the convolutional layers
         with torch.no_grad():
             dummy_input = torch.zeros(1, in_channels, *self.in_shape)
             conv_features = self.encoder_conv(dummy_input)
             _, self.hidden_c, self.hidden_h, self.hidden_w = conv_features.shape
             flat_features = conv_features.numel() // conv_features.shape[0]
-            
+
         self.fc_mu = nn.Linear(flat_features, latent_dim)
         self.fc_logvar = nn.Linear(flat_features, latent_dim)
-        
+
         # 2. Decoder network block
         self.fc_decode = nn.Linear(latent_dim, flat_features)
-        
+
         # Dynamically set target sizes
         self.unflatten_shape = (self.hidden_c, self.hidden_h, self.hidden_w)
         self.unflatten = nn.Unflatten(dim=1, unflattened_size=self.unflatten_shape)
-        
+
         self.decoder_conv = nn.Sequential(
-            nn.ConvTranspose2d(64, 32, kernel_size=3, stride=2, padding=1, output_padding=1),
+            nn.ConvTranspose2d(
+                64, 32, kernel_size=3, stride=2, padding=1, output_padding=1
+            ),
             nn.ReLU(),
-            nn.ConvTranspose2d(32, in_channels, kernel_size=3, stride=2, padding=1, output_padding=1)
+            nn.ConvTranspose2d(
+                32, in_channels, kernel_size=3, stride=2, padding=1, output_padding=1
+            ),
         )
 
     def reparameterize(self, mu, logvar):
@@ -101,22 +109,22 @@ class ConvVAE(nn.Module):
         """Decode latent representations and interpolate to exact target spatial grid dimensions."""
         decoded_flat = self.fc_decode(z)
         reconstructed = self.decoder_conv(self.unflatten(decoded_flat))
-        
+
         # Dynamic alignment guarantees exact spatial match with input grid
         if reconstructed.shape[-2:] != self.in_shape:
             reconstructed = nn.functional.interpolate(
-                reconstructed, size=self.in_shape, mode='bilinear', align_corners=False
+                reconstructed, size=self.in_shape, mode="bilinear", align_corners=False
             )
         return reconstructed
 
     def forward(self, x):
         features = self.encoder_conv(x)
         flat_enc = features.view(features.size(0), -1)
-        
+
         mu = self.fc_mu(flat_enc)
         logvar = self.fc_logvar(flat_enc)
         z = self.reparameterize(mu, logvar)
-        
+
         reconstructed = self.decode(z)
         return reconstructed, mu, logvar
 
@@ -124,15 +132,23 @@ class ConvVAE(nn.Module):
 # ============= Dimensionality Reduction CVAE Framework =============
 class DimensionalityReductionCVAE:
     """Dimensionality Reduction using a Convolutional Variational Autoencoder"""
-    def __init__(self, comp: int, epochs: int = 40, batch_size: int = 16, lr: float = 1e-3, beta: float = 0.01):
+
+    def __init__(
+        self,
+        comp: int,
+        epochs: int = 40,
+        batch_size: int = 16,
+        lr: float = 1e-3,
+        beta: float = 0.01,
+    ):
         self.components = None
         self.comp = comp  # Latent dimensions
         self.epochs = epochs
         self.batch_size = batch_size
         self.lr = lr
         self.beta = beta  # Weighting parameter for KL Divergence
-        self.model = None 
-        self.shape = None # Expects (Depth, Height, Width) or (Height, Width)
+        self.model = None
+        self.shape = None  # Expects (Depth, Height, Width) or (Height, Width)
         self.bool_mask = None
         self.int_mask = None
         self.desc = None
@@ -143,16 +159,16 @@ class DimensionalityReductionCVAE:
 
     def set_from_simulation(self, sim):
         """Copy metadata framework directly from a Simulation instance."""
-        self.time_dim = getattr(sim, 'time_dim', None)
-        self.shape = getattr(sim, 'shape', None)
-        self.len = getattr(sim, 'len', None)
-        self.desc = getattr(sim, 'desc', None)
-        self.simulation = getattr(sim, 'simulation', None)
+        self.time_dim = getattr(sim, "time_dim", None)
+        self.shape = getattr(sim, "shape", None)
+        self.len = getattr(sim, "len", None)
+        self.desc = getattr(sim, "desc", None)
+        self.simulation = getattr(sim, "simulation", None)
 
     def vae_loss_function(self, recon_x, x, mu, logvar):
-        """Computes reconstruction loss (MSE) and balances it against 
+        """Computes reconstruction loss (MSE) and balances it against
         the Kullback-Leibler Divergence regularizer."""
-        recon_loss = nn.functional.mse_loss(recon_x, x, reduction='mean')
+        recon_loss = nn.functional.mse_loss(recon_x, x, reduction="mean")
         kl_element = 1 + logvar - mu.pow(2) - logvar.exp()
         kl_loss = -0.5 * torch.mean(torch.sum(kl_element, dim=1))
         total_loss = recon_loss + (self.beta * kl_loss)
@@ -161,58 +177,64 @@ class DimensionalityReductionCVAE:
     def decompose(self, simulation_array, length, info_desc=None):
         """Train the VAE on the historical sequence and extract structural components."""
         array = np.copy(simulation_array[:length])
-        
+
         # Capture structural fields: (Depth, Y, X) or (Y, X)
-        self.shape = array.shape[1:] 
+        self.shape = array.shape[1:]
         in_channels = self.shape[0] if len(self.shape) == 3 else 1
         spatial_shape = self.shape[-2:]
-        
+
         # Generate structural land-mask validation maps
         self.bool_mask = np.isfinite(array[0])
         array[np.isnan(array)] = 0.0
-        
+
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = ConvVAE(latent_dim=self.comp, in_channels=in_channels, in_shape=spatial_shape).to(device)
-        
+        self.model = ConvVAE(
+            latent_dim=self.comp, in_channels=in_channels, in_shape=spatial_shape
+        ).to(device)
+
         tensor_data = torch.tensor(array, dtype=torch.float32)
-        if tensor_data.dim() == 3:  # Fallback encapsulation if data lacks a depth/channel dimension
+        if (
+            tensor_data.dim() == 3
+        ):  # Fallback encapsulation if data lacks a depth/channel dimension
             tensor_data = tensor_data.unsqueeze(1)
-            
+
         dataset = TensorDataset(tensor_data)
         dataloader = DataLoader(dataset, batch_size=self.batch_size, shuffle=True)
         optimizer = optim.Adam(self.model.parameters(), lr=self.lr)
-        
+
         self.model.train()
         for epoch in range(self.epochs):
             epoch_loss = 0.0
             epoch_recon = 0.0
             epoch_kl = 0.0
-            
+
             for batch in dataloader:
                 inputs = batch[0].to(device)
                 optimizer.zero_grad()
-                
+
                 outputs, mu, logvar = self.model(inputs)
                 loss, r_loss, kl = self.vae_loss_function(outputs, inputs, mu, logvar)
-                
+
                 loss.backward()
                 optimizer.step()
-                
+
                 epoch_loss += loss.item() * inputs.size(0)
                 epoch_recon += r_loss.item() * inputs.size(0)
                 epoch_kl += kl.item() * inputs.size(0)
-                
+
             if (epoch + 1) % 10 == 0 or epoch == 0:
-                print(f"Epoch {epoch+1:02d}/{self.epochs} | Total Loss: {epoch_loss/length:.6f} "
-                      f"(Recon MSE: {epoch_recon/length:.6f}, KL Div: {epoch_kl/length:.6f})")
-        
+                print(
+                    f"Epoch {epoch + 1:02d}/{self.epochs} | Total Loss: {epoch_loss / length:.6f} "
+                    f"(Recon MSE: {epoch_recon / length:.6f}, KL Div: {epoch_kl / length:.6f})"
+                )
+
         self.model.eval()
         with torch.no_grad():
             full_tensor = torch.tensor(array, dtype=torch.float32).to(device)
             if full_tensor.dim() == 3:
                 full_tensor = full_tensor.unsqueeze(1)
             _, mu_components, _ = self.model(full_tensor)
-            
+
         self.components = mu_components.cpu().numpy()
         return self.components, self.model, self.bool_mask
 
@@ -222,46 +244,56 @@ class DimensionalityReductionCVAE:
             forecast_scores = predictions.iloc[begin:, :n].to_numpy()
         else:
             forecast_scores = np.asarray(predictions)[begin:, :n]
-            
-        reconstructed_data = self.reconstruct_components(n=n, custom_scores=forecast_scores)
-        
-        mask_source = info["mask"] if (info is not None and "mask" in info) else self.bool_mask
+
+        reconstructed_data = self.reconstruct_components(
+            n=n, custom_scores=forecast_scores
+        )
+
+        mask_source = (
+            info["mask"] if (info is not None and "mask" in info) else self.bool_mask
+        )
         int_mask = mask_source.astype(np.int32).reshape(self.shape)
-        
+
         desc_stats = info["desc"] if (info is not None and "desc" in info) else self.desc
         if desc_stats and "std" in desc_stats:
-            reconstructed_data = reconstructed_data * 2 * desc_stats["std"] + desc_stats["mean"]
-            
+            reconstructed_data = (
+                reconstructed_data * 2 * desc_stats["std"] + desc_stats["mean"]
+            )
+
         return int_mask, reconstructed_data
 
     def reconstruct_components(self, n: int, custom_scores=None):
         """Pass structural parameters back through decoder and restore ocean mask."""
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        
+
         if custom_scores is not None:
             latent_scores = np.copy(custom_scores)
         else:
             latent_scores = np.copy(self.components[:, :n])
-            
+
         if n < self.comp:
             padding = np.zeros((len(latent_scores), self.comp - n))
             latent_scores = np.hstack([latent_scores, padding])
-            
+
         latent_tensor = torch.tensor(latent_scores, dtype=torch.float32).to(device)
         self.model.eval()
         with torch.no_grad():
             # Uses decode() to guarantee exact spatial grid dimensions
             reconstructed = self.model.decode(latent_tensor).cpu().numpy()
-            
+
         # 1. Remove the channel dimension if single-channel 2D data
         if reconstructed.shape[1] == 1 and len(self.shape) == 2:
             reconstructed = np.squeeze(reconstructed, axis=1)
-            
+
         # 2. Expand mask for broadcasting across time/depth dimensions
-        mask_expanded = self.bool_mask[None, ...] if len(self.bool_mask.shape) == 2 else self.bool_mask
+        mask_expanded = (
+            self.bool_mask[None, ...]
+            if len(self.bool_mask.shape) == 2
+            else self.bool_mask
+        )
         if len(reconstructed.shape) > len(mask_expanded.shape):
             mask_expanded = mask_expanded[None, ...]
-            
+
         # 3. Restore land NaNs
         reconstructed = np.where(mask_expanded, reconstructed, np.nan)
         return reconstructed
@@ -271,16 +303,16 @@ class DimensionalityReductionCVAE:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         latent_vector = np.zeros((1, self.comp))
         if n < self.comp:
-            latent_vector[0, n] = 1.0 
-            
+            latent_vector[0, n] = 1.0
+
         latent_tensor = torch.tensor(latent_vector, dtype=torch.float32).to(device)
         self.model.eval()
         with torch.no_grad():
             component_map = self.model.decode(latent_tensor).cpu().numpy()[0]
-            
+
         if component_map.shape[0] == 1 and len(self.shape) == 2:
             component_map = np.squeeze(component_map, axis=0)
-            
+
         component_map[~self.bool_mask] = np.nan
         if self.desc and "std" in self.desc:
             component_map = component_map * 2 * self.desc["std"] + self.desc["mean"]
@@ -290,31 +322,39 @@ class DimensionalityReductionCVAE:
         """Compute error metric (RMSE) between reconstructions and truth in physical scale."""
         reconstruction = self.reconstruct_components(n)
         truth = np.copy(self.simulation)
-        
+
         if truth is None:
-            raise ValueError("Base target simulation data matrix is missing or unassigned.")
-            
+            raise ValueError(
+                "Base target simulation data matrix is missing or unassigned."
+            )
+
         if self.desc and "std" in self.desc:
             reconstruction = reconstruction * 2 * self.desc["std"] + self.desc["mean"]
-            
-        if hasattr(truth, 'values'):
+
+        if hasattr(truth, "values"):
             truth = truth.values
-            
+
         if self.desc and "std" in self.desc:
             truth = truth * 2 * self.desc["std"] + self.desc["mean"]
-            
+
         if len(np.shape(truth)) == 3:
             valid_count = np.count_nonzero(~np.isnan(truth[0]))
-            rmse_values = np.sqrt(np.nansum((truth - reconstruction) ** 2, axis=(1, 2)) / valid_count)
-            rmse_map = np.sqrt(np.nansum((truth - reconstruction) ** 2, axis=0) / self.len)
+            rmse_values = np.sqrt(
+                np.nansum((truth - reconstruction) ** 2, axis=(1, 2)) / valid_count
+            )
+            rmse_map = np.sqrt(
+                np.nansum((truth - reconstruction) ** 2, axis=0) / self.len
+            )
         else:
             valid_count = np.count_nonzero(~np.isnan(truth[0]), axis=(1, 2))
             rmse_values = np.nansum((truth - reconstruction) ** 2, axis=(2, 3))
             for i in range(len(valid_count)):
                 rmse_values[:, i] = rmse_values[:, i] / valid_count[i]
             rmse_values = np.sqrt(rmse_values)
-            rmse_map = np.sqrt(np.nansum((truth - reconstruction) ** 2, axis=0) / self.len)
-        
+            rmse_map = np.sqrt(
+                np.nansum((truth - reconstruction) ** 2, axis=0) / self.len
+            )
+
         return reconstruction, rmse_values, rmse_map
 
     def save_weights(self, base_path: str):
@@ -322,21 +362,27 @@ class DimensionalityReductionCVAE:
         if os.path.isdir(base_path):
             weight_path = os.path.join(base_path, "vae_weights.pt")
         else:
-            clean_path = base_path.replace(".npz", "").replace("_weights.pt", "").replace(".pkl", "")
+            clean_path = (
+                base_path.replace(".npz", "")
+                .replace("_weights.pt", "")
+                .replace(".pkl", "")
+            )
             dirname, basename = os.path.split(clean_path)
             if basename.startswith("pca_"):
                 basename = basename[4:]
             weight_path = os.path.join(dirname, f"{basename}_vae_weights.pt")
-        
+
         if self.model is not None:
             torch.save(self.model.state_dict(), weight_path)
             print(f"[CVAE] Model weights successfully written to: {weight_path}")
 
-    def load_weights(self, base_path: str, in_channels: int = None, spatial_shape: tuple = None):
+    def load_weights(
+        self, base_path: str, in_channels: int = None, spatial_shape: tuple = None
+    ):
         """Re-instantiates the network block and maps the extracted state dictionary."""
         if in_channels is None:
             in_channels = self.shape[0] if (self.shape and len(self.shape) == 3) else 1
-            
+
         if spatial_shape is None:
             if self.shape is not None:
                 spatial_shape = self.shape[-2:]
@@ -345,19 +391,25 @@ class DimensionalityReductionCVAE:
                     "[CVAE] Cannot initialize ConvVAE: 'spatial_shape' is None and 'self.shape' is unassigned. "
                     "Please provide 'spatial_shape=(height, width)' explicitly."
                 )
-            
+
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = ConvVAE(latent_dim=self.comp, in_channels=in_channels, in_shape=spatial_shape).to(device)
-        
+        self.model = ConvVAE(
+            latent_dim=self.comp, in_channels=in_channels, in_shape=spatial_shape
+        ).to(device)
+
         if os.path.isdir(base_path):
             weight_path = os.path.join(base_path, "vae_weights.pt")
         else:
-            clean_path = base_path.replace(".npz", "").replace("_weights.pt", "").replace(".pkl", "")
+            clean_path = (
+                base_path.replace(".npz", "")
+                .replace("_weights.pt", "")
+                .replace(".pkl", "")
+            )
             dirname, basename = os.path.split(clean_path)
             if basename.startswith("pca_"):
                 basename = basename[4:]
             weight_path = os.path.join(dirname, f"{basename}_vae_weights.pt")
-            
+
         try:
             self.model.load_state_dict(torch.load(weight_path, map_location=device))
             self.model.eval()
@@ -367,20 +419,25 @@ class DimensionalityReductionCVAE:
             if os.path.exists(alt_path):
                 self.model.load_state_dict(torch.load(alt_path, map_location=device))
                 self.model.eval()
-                print(f"[CVAE] Network weights successfully reloaded from fallback: {alt_path}")
+                print(
+                    f"[CVAE] Network weights successfully reloaded from fallback: {alt_path}"
+                )
             else:
-                print(f"[CVAE] Warning: Weight file not found at {weight_path}. Model remains un-initialized.")
+                print(
+                    f"[CVAE] Warning: Weight file not found at {weight_path}. Model remains un-initialized."
+                )
 
     def __getstate__(self):
         """Prepares class state for pickle by stripping out un-picklable PyTorch model objects."""
         state = self.__dict__.copy()
-        state['model'] = None
+        state["model"] = None
         return state
 
     def __setstate__(self, state):
         """Restores class state after pickle extraction."""
         self.__dict__.update(state)
         self.model = None
+
 
 class DimensionalityReductionPCA(DimensionalityReduction):
     """Dimensionality reduction using classical Principal Component Analysis (PCA).
@@ -926,5 +983,5 @@ class DimensionalityReductionKernelPCA(DimensionalityReduction):
 dimensionality_reduction_techniques = {
     "PCA": DimensionalityReductionPCA,
     "KernelPCA": DimensionalityReductionKernelPCA,
-    "cvae":DimensionalityReductionCVAE
+    "cvae": DimensionalityReductionCVAE,
 }

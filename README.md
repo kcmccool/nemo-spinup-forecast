@@ -193,6 +193,7 @@ reinstalling the package — just edit the YAML and rerun the CLI.
 ```python
 from nemo_spinup_forecast.dimensionality_reduction import DimensionalityReduction
 
+
 class MyDR(DimensionalityReduction):
     def __init__(self, comp, **kwargs):
         self.comp = comp
@@ -218,6 +219,7 @@ Register the class in the `dimensionality_reduction_techniques` dict at the bott
 
 ```python
 from nemo_spinup_forecast.forecast_method import BaseForecaster
+
 
 class MyForecaster(BaseForecaster):
     def __init__(self, **params):
